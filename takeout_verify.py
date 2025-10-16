@@ -247,7 +247,7 @@ def detect_extensionless_media(sidecars: List[Path]) -> List[dict]:
             continue
         stem = s[: -len(SIDECAR_SUFFIX)]
         media = Path(stem)
-        if media.exists() and media.is_file() and media.suffix == '':
+        if media.exists() and media.is_file() and not media.name.endswith('.json') and not MEDIA_EXT_RE.search(media.name):
             m = mime_type(media)
             suggested = MIME_EXT_MAP.get(m, None)
             findings.append({
@@ -261,7 +261,7 @@ def detect_extensionless_media(sidecars: List[Path]) -> List[dict]:
         elif stem == ".supplemental-metadata":
             # Special case for malformed sidecars named ".supplemental-metadata.json"
             folder = Path(s).parent
-            possible_media = [p for p in folder.iterdir() if p.is_file() and p.name.startswith('.') and p.suffix == '' and not p.name.endswith('.json')]
+            possible_media = [p for p in folder.iterdir() if p.is_file() and p.name.startswith('.') and not p.name.endswith('.json') and not MEDIA_EXT_RE.search(p.name)]
             if possible_media:
                 media = possible_media[0]  # assume the first one
                 m = mime_type(media)
