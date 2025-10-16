@@ -696,13 +696,7 @@ def main():
                 f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\tsidecar_path\n")
                 for t in tasks:
                     if not t['candidates']:
-                        ext_part = ''
-                        if '.' not in t['stem']:
-                            ext = MIME_EXT_MAP.get(t['mime'], '')
-                            if ext:
-                                ext_part = '.' + ext
-                            else:
-                                ext_part = '<unknown-ext>'
+                        ext_part = MIME_EXT_MAP.get(t['mime'], '.jpg') if '.' not in t['stem'] else ''
                         f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\t{t['sidecar']}\n")
                         continue
                     chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
@@ -802,13 +796,7 @@ def main():
                 f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\tsidecar_path\n")
                 for t in tasks:
                     if not t['candidates']:
-                        ext_part = ''
-                        if '.' not in t['stem']:
-                            ext = MIME_EXT_MAP.get(t['mime'], '')
-                            if ext:
-                                ext_part = '.' + ext
-                            else:
-                                ext_part = '<unknown-ext>'
+                        ext_part = MIME_EXT_MAP.get(t['mime'], '.jpg') if not Path(t['stem']).suffix else ''
                         f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\t{t['sidecar']}\n")
                         continue
                     chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
@@ -947,13 +935,19 @@ def main():
                         break
                 if chosen_bn is None:
                     chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
-                desired = chosen_bn
-                if '.' not in desired:
-                    ext = MIME_EXT_MAP.get(t['mime'], '')
-                    if ext:
-                        desired = chosen_bn + '.' + ext
+                if extracted_src is not None:
+                    if Path(chosen_bn).suffix:
+                        desired = chosen_bn
                     else:
-                        desired = chosen_bn + '<unknown-ext>'
+                        mime = mime_type(extracted_src)
+                        ext = MIME_EXT_MAP.get(mime, '.jpg')
+                        desired = chosen_bn + ext
+                else:
+                    if Path(chosen_bn).suffix:
+                        desired = chosen_bn
+                    else:
+                        ext = MIME_EXT_MAP.get(t['mime'], '.jpg')
+                        desired = chosen_bn + ext
                 t['desired_filename'] = desired
                 t['internal'] = chosen_internal
                 if extracted_src is not None:
