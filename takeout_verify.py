@@ -40,10 +40,11 @@ import subprocess
 import sys
 from collections import defaultdict, Counter
 from pathlib import Path
-from typing import Dict, List, Tuple, Iterable
+from typing import Dict, List, Tuple, Iterable, Optional
 import shutil
 import hashlib
 import io
+from tqdm import tqdm
 
 class _Tee(io.TextIOBase):
     def __init__(self, *streams):
@@ -194,15 +195,15 @@ def sidecar_missing_media(sidecars: List[Path]) -> List[Tuple[Path, Path, str]]:
     Return list of tuples: (sidecar_path, expected_media_path_without_ext, basename).
     """
     missing = []
-    for j in sidecars:
+    for j in tqdm(sidecars, desc="Scanning sidecars for missing media"):
         s = str(j)
         if s.endswith(SIDECAR_SUFFIX):
             s = s[: -len(SIDECAR_SUFFIX)]
         base = Path(s)
         folder = base.parent
-        stem = base.name  # expected basename without extension
+        stem = s  # expected media name, may include extension
         has_media = False
-        # Scan siblings for any media that matches the stem (case-insensitive on ext)
+        # Scan siblings for any media that matches the stem
         if folder.exists():
             for p in folder.iterdir():
                 if not p.is_file():
@@ -211,8 +212,9 @@ def sidecar_missing_media(sidecars: List[Path]) -> List[Tuple[Path, Path, str]]:
                     continue  # ignore AppleDouble files
                 if p.name.endswith('.json'):
                     continue
-                # match exact basename (stem + extension), or extensionless file
-                if p.stem == stem and (MEDIA_EXT_RE.search(p.name) or p.suffix == ''):
+                # If stem has extension, check exact name; else check stem
+                matches_stem = (p.name == stem if '.' in stem else p.stem == stem)
+                if matches_stem and (MEDIA_EXT_RE.search(p.name) or p.suffix == ''):
                     has_media = True
                     break
         if not has_media:
@@ -252,7 +254,7 @@ def detect_extensionless_media(sidecars: List[Path]) -> List[dict]:
     Return list of dicts with keys: folder, stem, media_path, sidecar_path, mime, suggested_ext.
     """
     findings = []
-    for j in sidecars:
+    for j in tqdm(sidecars, desc="Detecting extensionless media"):
         s = str(j)
         if not s.endswith(SIDECAR_SUFFIX):
             continue
@@ -310,14 +312,104 @@ def fix_extensionless_media(findings: List[dict], dry_run: bool, force: bool):
             print(f"  [ERR] failed to fix {media}: {e}", file=sys.stderr)
 
 
-def choose_source_for_basename(stem: str, extracted_root: Path, basename_to_media_entries: Dict[str, List[Tuple[Path, str]]]) -> List[Tuple[str, Path, Path]]:
+def load_catalog_from_tsv(tsv_path: Path) -> List[Tuple[Path, str, bool]]:
+    """Load archive catalog from TSV file."""
+    entries = []
+    with tsv_path.open('r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split('\t')
+            if len(parts) == 2:
+                z, internal = parts
+                entries.append((Path(z), internal, False))  # assume file
+    return entries
+
+
+def load_missing_from_txt(txt_path: Path) -> List[str]:
+    """Load missing files list from TXT file."""
+    missing = []
+    with txt_path.open('r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                missing.append(line)
+    return missing
+
+
+def load_extless_from_tsv(tsv_path: Path) -> List[dict]:
+    """Load extensionless media findings from TSV file."""
+    findings = []
+    with tsv_path.open('r', encoding='utf-8') as f:
+        next(f)  # skip header
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split('\t')
+            if len(parts) == 4:
+                folder, stem, mime, suggested_ext = parts
+                suggested_ext = suggested_ext if suggested_ext else None
+                findings.append({
+                    'folder': folder,
+                    'stem': stem,
+                    'media_path': Path(folder) / stem,
+                    'sidecar_path': Path(folder) / (stem + SIDECAR_SUFFIX),
+                    'mime': mime,
+                    'suggested_ext': suggested_ext,
+                })
+    return findings
+
+
+def load_tasks_from_plan(plan_tsv: Path, extracted_root: Path) -> List[dict]:
+    """Load tasks from album fill plan TSV file."""
+    tasks = []
+    with plan_tsv.open('r', encoding='utf-8') as f:
+        next(f)  # skip header
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split('\t')
+            if len(parts) == 5:
+                album_folder_str, desired_filename, source_state, source_path_or_zip, internal_if_zip = parts
+                album_folder = Path(album_folder_str)
+                stem = Path(desired_filename).stem  # remove ext
+                sidecar = album_folder / (stem + SIDECAR_SUFFIX)
+                if source_state == 'EXTRACTED':
+                    extracted_src = Path(source_path_or_zip)
+                    zip_path = None
+                    internal = None
+                    candidates = [(desired_filename, extracted_src, zip_path)]
+                elif source_state == 'ARCHIVE':
+                    extracted_src = None
+                    zip_path = Path(source_path_or_zip)
+                    internal = internal_if_zip
+                    candidates = [(desired_filename, extracted_src, zip_path)]
+                else:
+                    # MISSING
+                    candidates = []
+                    internal = None
+                tasks.append({
+                    'album_folder': album_folder,
+                    'desired_filename': desired_filename,
+                    'stem': stem,
+                    'sidecar': sidecar,
+                    'candidates': candidates,
+                    'internal': internal,
+                })
+    return tasks
+
+
+def choose_source_for_basename(stem: str, extracted_root: Path, basename_to_media_entries: Dict[str, List[Tuple[Path, str]]]) -> List[Tuple[str, Optional[Path], Path]]:
     """
     Given a stem (e.g., 'DSC06959' or 'DSC06959-edited'), find candidate source files:
     - First, look for exact basename matches in the catalog index across archives (any folder).
     - Return list of triples: (basename, extracted_source_path_if_exists, archive_zip_path_if_needed)
       If extracted_source_path_if_exists is None, it means we must extract from the zip.
     """
-    candidates: List[Tuple[str, Path, Path]] = []
+    candidates: List[Tuple[str, Optional[Path], Path]] = []
     probes = [
         f"{stem}.JPG", f"{stem}.JPEG", f"{stem}.HEIC", f"{stem}.PNG", f"{stem}.WEBP",
         f"{stem}.TIF", f"{stem}.TIFF", f"{stem}.BMP",
@@ -408,104 +500,220 @@ def main():
         report_dir.mkdir(parents=True, exist_ok=True)
         _clean_reports(report_dir)
 
-    warn_gap_in_parts(archives_dir)
+        warn_gap_in_parts(archives_dir)
 
-    print(f"[1/6] Scanning archives under: {archives_dir}")
-    entries = build_archive_catalog(archives_dir)
-    print(f"  - archives scanned: {len({z for z,_,_ in entries})}")
-    print(f"  - catalog entries:  {len(entries)}")
-
-    print(f"[2/6] Building indexes…")
-    internal_to_zip, basename_to_media_entries, all_internal_files = index_catalog(entries)
-
-    # Persist catalog for later inspection
     cat_tsv = report_dir / 'takeout_zip_catalog.tsv'
-    with cat_tsv.open('w', encoding='utf-8') as f:
-        for z, internal, is_dir in entries:
-            if not is_dir:
-                f.write(f"{z}\t{internal}\n")
-    print(f"  - wrote catalog: {cat_tsv}")
-
-    print(f"[3/6] Verifying extraction under: {extracted_root}")
-    missing_from_extracted = verify_extraction(all_internal_files, extracted_root)
     miss_file = report_dir / 'missing_from_extracted.txt'
-    with miss_file.open('w', encoding='utf-8') as f:
-        for m in sorted(missing_from_extracted):
-            f.write(m + '\n')
-    print(f"  - files missing from extracted tree: {len(missing_from_extracted)}")
-    print(f"  - list: {miss_file}")
-
-    print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
-    sidecars = find_sidecar_jsons(extracted_root)
-    sidecar_missing = sidecar_missing_media(sidecars)
-    print(f"  - sidecars total: {len(sidecars)}")
-    print(f"  - sidecars missing media next to them: {len(sidecar_missing)}")
-    # Extensionless media report & optional fix
-    extless = detect_extensionless_media(sidecars)
-    extrep = report_dir / 'extensionless_media.tsv'
-    with extrep.open('w', encoding='utf-8') as f:
-        f.write('folder\tstem\tmime\tsuggested_ext\n')
-        for it in extless:
-            f.write(f"{it['folder']}\t{it['stem']}\t{it['mime']}\t{it['suggested_ext'] or ''}\n")
-    print(f"  - extensionless media next to sidecars: {len(extless)} (report: {extrep})")
-    if args.fix_extensionless and extless:
-        print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
-        fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
-
-
-    # Build tasks: for each missing, find source candidates
-    tasks = []  # each: dict with keys {album_folder, desired_filename, stem, sidecar, candidates}
-    stem_counts = Counter()
-    for sidecar_path, expected_base_path, stem in sidecar_missing:
-        album_folder = sidecar_path.parent
-        candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries)
-        tasks.append({
-            'album_folder': album_folder,
-            'desired_filename': None,  # fill after choosing source
-            'stem': stem,
-            'sidecar': sidecar_path,
-            'candidates': candidates,  # list of (basename, extracted_source_or_None, zip_path)
-        })
-        stem_counts[stem] += 1
-
-    # Report summary & duplicates across albums
-    dup_txt = report_dir / 'sidecar_missing_duplicates.txt'
-    with dup_txt.open('w', encoding='utf-8') as f:
-        for stem, cnt in stem_counts.most_common():
-            if cnt > 1:
-                f.write(f"{stem}\t{cnt}\n")
-    print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
-
-    # Build a human-readable plan
     plan_tsv = report_dir / 'album_fill_plan.tsv'
-    with plan_tsv.open('w', encoding='utf-8') as f:
-        f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
-        for t in tasks:
-            if not t['candidates']:
-                f.write(f"{t['album_folder']}\t{t['stem']}<unknown-ext>\tMISSING\t-\t-\n")
-                continue
-            # prefer an already-extracted candidate; otherwise keep first zip candidate
-            chosen_bn, extracted_src, zip_path = None, None, None
-            for bn, ex_src, zp in t['candidates']:
-                if ex_src is not None:
-                    chosen_bn, extracted_src, zip_path = bn, ex_src, None
-                    break
-            if chosen_bn is None:
-                chosen_bn, extracted_src, zip_path = t['candidates'][0]
-            t['desired_filename'] = chosen_bn
-            if extracted_src is not None:
-                f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
-            else:
-                # find the matching internal for chosen_bn in that zip
-                z_internal = None
-                for zp, internal in basename_to_media_entries.get(chosen_bn, []):
-                    if str(zp) == str(zip_path):
-                        z_internal = internal
-                        break
-                f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{z_internal}\n")
-    print(f"  - wrote plan: {plan_tsv}")
+    extrep = report_dir / 'extensionless_media.tsv'
+    dup_txt = report_dir / 'sidecar_missing_duplicates.txt'
 
-    # Show quick preview
+    tasks = []
+    if not args.clean_first and cat_tsv.exists():
+        print(f"[RESUME] Loading catalog from {cat_tsv}")
+        entries = load_catalog_from_tsv(cat_tsv)
+        print(f"  - loaded {len(entries)} entries")
+        internal_to_zip, basename_to_media_entries, all_internal_files = index_catalog(entries)
+
+        if miss_file.exists():
+            print(f"[RESUME] Loading missing from {miss_file}")
+            missing_from_extracted = load_missing_from_txt(miss_file)
+            print(f"  - loaded {len(missing_from_extracted)} missing")
+        else:
+            print(f"[3/6] Verifying extraction under: {extracted_root}")
+            missing_from_extracted = verify_extraction(all_internal_files, extracted_root)
+            with miss_file.open('w', encoding='utf-8') as f:
+                for m in sorted(missing_from_extracted):
+                    f.write(m + '\n')
+            print(f"  - files missing from extracted tree: {len(missing_from_extracted)}")
+            print(f"  - list: {miss_file}")
+
+        if plan_tsv.exists():
+            print(f"[RESUME] Loading plan from {plan_tsv}")
+            tasks = load_tasks_from_plan(plan_tsv, extracted_root)
+            print(f"  - loaded {len(tasks)} tasks")
+            stem_counts = Counter(t['stem'] for t in tasks)
+
+            extless = []
+            if extrep.exists():
+                print(f"[RESUME] Loading extensionless from {extrep}")
+                extless = load_extless_from_tsv(extrep)
+                print(f"  - loaded {len(extless)} extensionless")
+            else:
+                print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
+                sidecars = find_sidecar_jsons(extracted_root)
+                extless = detect_extensionless_media(sidecars)
+                with extrep.open('w', encoding='utf-8') as f:
+                    f.write('folder\tstem\tmime\tsuggested_ext\n')
+                    for it in extless:
+                        f.write(f"{it['folder']}\t{it['stem']}\t{it['mime']}\t{it['suggested_ext'] or ''}\n")
+                print(f"  - extensionless media next to sidecars: {len(extless)} (report: {extrep})")
+
+            if args.fix_extensionless and extless:
+                print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
+                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+
+            with dup_txt.open('w', encoding='utf-8') as f:
+                for stem, cnt in stem_counts.most_common():
+                    if cnt > 1:
+                        f.write(f"{stem}\t{cnt}\n")
+            print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
+
+        else:
+            print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
+            sidecars = find_sidecar_jsons(extracted_root)
+            sidecar_missing = sidecar_missing_media(sidecars)
+            print(f"  - sidecars total: {len(sidecars)}")
+            print(f"  - sidecars missing media next to them: {len(sidecar_missing)}")
+
+            extless = detect_extensionless_media(sidecars)
+            with extrep.open('w', encoding='utf-8') as f:
+                f.write('folder\tstem\tmime\tsuggested_ext\n')
+                for it in extless:
+                    f.write(f"{it['folder']}\t{it['stem']}\t{it['mime']}\t{it['suggested_ext'] or ''}\n")
+            print(f"  - extensionless media next to sidecars: {len(extless)} (report: {extrep})")
+
+            if args.fix_extensionless and extless:
+                print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
+                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+
+            stem_counts = Counter()
+            for sidecar_path, expected_base_path, stem in sidecar_missing:
+                album_folder = sidecar_path.parent
+                candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries)
+                tasks.append({
+                    'album_folder': album_folder,
+                    'desired_filename': None,
+                    'stem': stem,
+                    'sidecar': sidecar_path,
+                    'candidates': candidates,
+                    'internal': None,  # will be set later
+                })
+                stem_counts[stem] += 1
+
+            with dup_txt.open('w', encoding='utf-8') as f:
+                for stem, cnt in stem_counts.most_common():
+                    if cnt > 1:
+                        f.write(f"{stem}\t{cnt}\n")
+            print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
+
+            with plan_tsv.open('w', encoding='utf-8') as f:
+                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+                for t in tasks:
+                    if not t['candidates']:
+                        ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
+                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                        continue
+                    chosen_bn, extracted_src, zip_path = None, None, None
+                    for bn, ex_src, zp in t['candidates']:
+                        if ex_src is not None:
+                            chosen_bn, extracted_src, zip_path = bn, ex_src, None
+                            break
+                    if chosen_bn is None:
+                        chosen_bn, extracted_src, zip_path = t['candidates'][0]
+                    t['desired_filename'] = chosen_bn
+                    if extracted_src is not None:
+                        f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
+                        t['internal'] = None
+                    else:
+                        z_internal = None
+                        for zp, internal in basename_to_media_entries.get(chosen_bn, []):
+                            if str(zp) == str(zip_path):
+                                z_internal = internal
+                                break
+                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{z_internal}\n")
+                        t['internal'] = z_internal
+            print(f"  - wrote plan: {plan_tsv}")
+
+    else:
+        print(f"[1/6] Scanning archives under: {archives_dir}")
+        entries = build_archive_catalog(archives_dir)
+        print(f"  - archives scanned: {len({z for z,_,_ in entries})}")
+        print(f"  - catalog entries:  {len(entries)}")
+
+        print(f"[2/6] Building indexes…")
+        internal_to_zip, basename_to_media_entries, all_internal_files = index_catalog(entries)
+
+        with cat_tsv.open('w', encoding='utf-8') as f:
+            for z, internal, is_dir in entries:
+                if not is_dir:
+                    f.write(f"{z}\t{internal}\n")
+        print(f"  - wrote catalog: {cat_tsv}")
+
+        print(f"[3/6] Verifying extraction under: {extracted_root}")
+        missing_from_extracted = verify_extraction(all_internal_files, extracted_root)
+        with miss_file.open('w', encoding='utf-8') as f:
+            for m in sorted(missing_from_extracted):
+                f.write(m + '\n')
+        print(f"  - files missing from extracted tree: {len(missing_from_extracted)}")
+        print(f"  - list: {miss_file}")
+
+        print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
+        sidecars = find_sidecar_jsons(extracted_root)
+        sidecar_missing = sidecar_missing_media(sidecars)
+        print(f"  - sidecars total: {len(sidecars)}")
+        print(f"  - sidecars missing media next to them: {len(sidecar_missing)}")
+
+        extless = detect_extensionless_media(sidecars)
+        with extrep.open('w', encoding='utf-8') as f:
+            f.write('folder\tstem\tmime\tsuggested_ext\n')
+            for it in extless:
+                f.write(f"{it['folder']}\t{it['stem']}\t{it['mime']}\t{it['suggested_ext'] or ''}\n")
+        print(f"  - extensionless media next to sidecars: {len(extless)} (report: {extrep})")
+
+        if args.fix_extensionless and extless:
+            print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
+            fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+
+        stem_counts = Counter()
+        for sidecar_path, expected_base_path, stem in sidecar_missing:
+            album_folder = sidecar_path.parent
+            candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries)
+            tasks.append({
+                'album_folder': album_folder,
+                'desired_filename': None,
+                'stem': stem,
+                'sidecar': sidecar_path,
+                'candidates': candidates,
+                'internal': None,  # will be set
+            })
+            stem_counts[stem] += 1
+
+        with dup_txt.open('w', encoding='utf-8') as f:
+            for stem, cnt in stem_counts.most_common():
+                if cnt > 1:
+                    f.write(f"{stem}\t{cnt}\n")
+        print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
+
+        with plan_tsv.open('w', encoding='utf-8') as f:
+            f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+            for t in tasks:
+                if not t['candidates']:
+                    ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
+                    f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                    continue
+                chosen_bn, extracted_src, zip_path = None, None, None
+                for bn, ex_src, zp in t['candidates']:
+                    if ex_src is not None:
+                        chosen_bn, extracted_src, zip_path = bn, ex_src, None
+                        break
+                if chosen_bn is None:
+                    chosen_bn, extracted_src, zip_path = t['candidates'][0]
+                t['desired_filename'] = chosen_bn
+                if extracted_src is not None:
+                    f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
+                    t['internal'] = None
+                else:
+                    z_internal = None
+                    for zp, internal in basename_to_media_entries.get(chosen_bn, []):
+                        if str(zp) == str(zip_path):
+                            z_internal = internal
+                            break
+                    f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{z_internal}\n")
+                    t['internal'] = z_internal
+        print(f"  - wrote plan: {plan_tsv}")
+
+    # Common part
     to_fix = [t for t in tasks if t['candidates']]
     print(f"[5/6] Preview: {len(to_fix)} album media to place (that we can source).")
     preview_n = min(10, len(to_fix))
@@ -513,7 +721,6 @@ def main():
         state = "EXTRACTED" if any(ex is not None for _, ex, _ in t['candidates']) else "ARCHIVE"
         print(f"  {i:>3}. {t['album_folder'].name}/{t['desired_filename']}  <- {state}")
 
-    # Prompt / auto-confirm
     proceed = args.yes
     if not args.yes:
         ans = input(f"[6/6] {('DRY ' if args.dry_run else '')}Copy/move into album folders? ({len(to_fix)} files) [y/N]: ").strip().lower()
@@ -522,11 +729,10 @@ def main():
         print("No changes made. Use --yes to apply, or inspect reports.")
         return
 
-    # Execute copy/extract
+    # Execute
     for t in to_fix:
         dest_folder: Path = t['album_folder']
         chosen_bn = t['desired_filename']
-        # pick a usable source
         src_path = None
         zip_src = None
         for bn, ex_src, zp in t['candidates']:
@@ -534,35 +740,20 @@ def main():
                 continue
             if ex_src is not None and ex_src.is_file():
                 src_path = ex_src
-                break
             else:
                 zip_src = zp
         if src_path is None and zip_src is not None:
-            # we must know the internal path for this basename in this zip
-            z_internal = None
-            for zp2, internal in basename_to_media_entries.get(chosen_bn, []):
-                if str(zp2) == str(zip_src):
-                    z_internal = internal
-                    break
+            z_internal = t['internal']
             if z_internal:
-                if args.dry_run:
-                    print(f"  [DRY] would extract from ZIP: {zip_src} :: {z_internal}")
+                tmp_dir = dest_folder / '.unar_tmp'
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                unar_extract(zip_src, z_internal, tmp_dir)
+                extracted_file = tmp_dir / Path(z_internal).name
+                if extracted_file.is_file():
+                    src_path = extracted_file
                 else:
-                    # extract to a temp dir inside the album folder (to avoid permission issues)
-                    tmpdir = dest_folder / '.unar_tmp'
-                    try:
-                        unar_extract(zip_src, z_internal, tmpdir)
-                        candidate = tmpdir / z_internal
-                        if candidate.is_file():
-                            src_path = candidate
-                        else:
-                            # Sometimes unar strips the top-level folder; try basename fallback
-                            candidate2 = tmpdir / os.path.basename(z_internal)
-                            if candidate2.is_file():
-                                src_path = candidate2
-                    except subprocess.CalledProcessError as e:
-                        print(f"[ERROR] unar failed for {zip_src} :: {z_internal}: {e}", file=sys.stderr)
-                        src_path = None
+                    print(f"[WARN] Failed to extract {z_internal} from {zip_src}", file=sys.stderr)
+                    continue
 
         if args.dry_run:
             print(f"  [DRY] would place into album: {dest_folder}/{chosen_bn}")
@@ -572,25 +763,26 @@ def main():
             print(f"[WARN] Could not source {chosen_bn} for album {dest_folder}", file=sys.stderr)
             continue
 
-        # Optional checksum check if destination exists
-        dest_path = dest_folder / chosen_bn
-        if dest_path.exists() and args.checksum:
-            try:
-                if sha1sum(dest_path) != sha1sum(src_path):
-                    print(f"[WARN] Destination exists with different content: {dest_path}", file=sys.stderr)
-            except Exception as e:
-                print(f"[WARN] Checksum failed for {dest_path}: {e}", file=sys.stderr)
+        if args.checksum:
+            dest_path = dest_folder / chosen_bn
+            if dest_path.exists():
+                try:
+                    src_hash = sha1sum(src_path)
+                    dest_hash = sha1sum(dest_path)
+                    if src_hash == dest_hash:
+                        print(f"  [SKIP] checksum match: {dest_path}")
+                        continue
+                    else:
+                        print(f"  [WARN] checksum mismatch, overwriting: {dest_path}", file=sys.stderr)
+                except Exception as e:
+                    print(f"  [WARN] checksum failed: {e}, proceeding", file=sys.stderr)
 
-        # copy or move
         copy_into_album(dest_folder, chosen_bn, src_path, dry_run=False, action=args.action)
 
-        # clean tmp if used (never in dry-run)
         tmp_root = dest_folder / '.unar_tmp'
         if tmp_root.exists():
-            # Best-effort cleanup; ensure we only remove our exact temp root
             try:
-                if tmp_root.is_dir() and tmp_root.parent == dest_folder:
-                    shutil.rmtree(tmp_root)
+                shutil.rmtree(tmp_root)
             except Exception:
                 pass
 
