@@ -509,17 +509,25 @@ def main():
     global_media: Dict[str, List[Path]] = {}
     gp_root = extracted_root / 'Takeout' / 'Google Photos'
     if gp_root.exists():
+        # Count total files for progress bar
+        total_files = 0
         for root, dirs, files in os.walk(gp_root):
             for f in files:
-                if f.startswith('._') or f.endswith('.json'):
-                    continue
-                if MEDIA_EXT_RE.search(f) or not '.' in f:
-                    path = Path(root) / f
-                    if path.is_file():
-                        basename = f
-                        if basename not in global_media:
-                            global_media[basename] = []
-                        global_media[basename].append(path)
+                if not f.startswith('._') and not f.endswith('.json') and (MEDIA_EXT_RE.search(f) or not '.' in f):
+                    total_files += 1
+        with tqdm(total=total_files, desc="Building global media index") as pbar:
+            for root, dirs, files in os.walk(gp_root):
+                for f in files:
+                    if f.startswith('._') or f.endswith('.json'):
+                        continue
+                    if MEDIA_EXT_RE.search(f) or not '.' in f:
+                        path = Path(root) / f
+                        if path.is_file():
+                            basename = f
+                            if basename not in global_media:
+                                global_media[basename] = []
+                            global_media[basename].append(path)
+                            pbar.update(1)
     print(f"  - indexed {sum(len(v) for v in global_media.values())} media files")
 
     cat_tsv = report_dir / 'takeout_zip_catalog.tsv'
