@@ -368,12 +368,12 @@ def load_tasks_from_plan(plan_tsv: Path, extracted_root: Path) -> List[dict]:
                     extracted_src = Path(source_path_or_zip)
                     zip_path = None
                     internal = None
-                    candidates = [(desired_filename, extracted_src, zip_path)]
+                    candidates = [(desired_filename, extracted_src, zip_path, internal)]
                 elif source_state == 'ARCHIVE':
                     extracted_src = None
                     zip_path = Path(source_path_or_zip)
                     internal = internal_if_zip
-                    candidates = [(desired_filename, extracted_src, zip_path)]
+                    candidates = [(desired_filename, extracted_src, zip_path, internal)]
                 else:
                     # MISSING
                     candidates = []
@@ -802,7 +802,7 @@ def main():
         return
 
     # Execute
-    for t in to_fix:
+    for t in tqdm(to_fix, desc="Filling albums"):
         dest_folder: Path = t['album_folder']
         chosen_bn = t['desired_filename']
         src_path = None
