@@ -124,7 +124,7 @@ def build_archive_catalog(archives_dir: Path) -> List[Tuple[Path, str, bool]]:
     zips = sorted(archives_dir.glob('takeout-*.zip'))
     if not zips:
         print(f"[WARN] No takeout-*.zip archives found under {archives_dir}", file=sys.stderr)
-    for z in zips:
+    for z in tqdm(zips, desc="Scanning archives"):
         try:
             data = lsar_json(z)
         except subprocess.CalledProcessError as e:
@@ -165,7 +165,7 @@ def verify_extraction(all_internal_files: Iterable[str], extracted_root: Path) -
     Return list of internal paths that are missing from the extracted tree.
     """
     missing = []
-    for internal in all_internal_files:
+    for internal in tqdm(all_internal_files, desc="Verifying extraction"):
         p = extracted_root / internal
         if not p.is_file():
             missing.append(internal)
@@ -189,34 +189,21 @@ def find_sidecar_jsons(extracted_root: Path) -> List[Path]:
                         seen.add(p)
     return candidates
 
-def sidecar_missing_media(sidecars: List[Path]) -> List[Tuple[Path, Path, str]]:
+def sidecar_missing_media(sidecars: List[Path], folder_media: Dict[Path, Dict[str, set]]) -> List[Tuple[Path, Path, str]]:
     """
     For each sidecar, check if a sibling media with same basename exists.
-    Return list of tuples: (sidecar_path, expected_media_path_without_ext, basename).
+    Return list of tuples: (sidecar_path, expected_media_path, basename).
     """
     missing = []
     for j in tqdm(sidecars, desc="Scanning sidecars for missing media"):
         s = str(j)
         if s.endswith(SIDECAR_SUFFIX):
             s = s[: -len(SIDECAR_SUFFIX)]
-        base = Path(s)
-        folder = base.parent
-        stem = s  # expected media name, may include extension
+        folder = Path(s).parent
+        stem = Path(s).name
         has_media = False
-        # Scan siblings for any media that matches the stem
-        if folder.exists():
-            for p in folder.iterdir():
-                if not p.is_file():
-                    continue
-                if p.name.startswith('._'):
-                    continue  # ignore AppleDouble files
-                if p.name.endswith('.json'):
-                    continue
-                # If stem has extension, check exact name; else check stem
-                matches_stem = (p.name == stem if '.' in stem else p.stem == stem)
-                if matches_stem and (MEDIA_EXT_RE.search(p.name) or p.suffix == ''):
-                    has_media = True
-                    break
+        if folder in folder_media:
+            has_media = (stem in folder_media[folder]['names'] if '.' in stem else stem in folder_media[folder]['stems'])
         if not has_media:
             missing.append((Path(j), folder / stem, stem))
     return missing
@@ -562,7 +549,15 @@ def main():
         else:
             print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
             sidecars = find_sidecar_jsons(extracted_root)
-            sidecar_missing = sidecar_missing_media(sidecars)
+            folder_media = {}
+            for sidecar in tqdm(sidecars, desc="Indexing media files by folder"):
+                folder = sidecar.parent
+                if folder not in folder_media:
+                    media_files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith('._') and not p.name.endswith('.json') and (MEDIA_EXT_RE.search(p.name) or p.suffix == '')]
+                    stems = {p.stem for p in media_files}
+                    names = {p.name for p in media_files}
+                    folder_media[folder] = {'stems': stems, 'names': names}
+            sidecar_missing = sidecar_missing_media(sidecars, folder_media)
             print(f"  - sidecars total: {len(sidecars)}")
             print(f"  - sidecars missing media next to them: {len(sidecar_missing)}")
 
@@ -650,7 +645,15 @@ def main():
 
         print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
         sidecars = find_sidecar_jsons(extracted_root)
-        sidecar_missing = sidecar_missing_media(sidecars)
+        folder_media = {}
+        for sidecar in tqdm(sidecars, desc="Indexing media files by folder"):
+            folder = sidecar.parent
+            if folder not in folder_media:
+                media_files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith('._') and not p.name.endswith('.json') and (MEDIA_EXT_RE.search(p.name) or p.suffix == '')]
+                stems = {p.stem for p in media_files}
+                names = {p.name for p in media_files}
+                folder_media[folder] = {'stems': stems, 'names': names}
+        sidecar_missing = sidecar_missing_media(sidecars, folder_media)
         print(f"  - sidecars total: {len(sidecars)}")
         print(f"  - sidecars missing media next to them: {len(sidecar_missing)}")
 
