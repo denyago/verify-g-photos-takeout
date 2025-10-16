@@ -574,6 +574,22 @@ def main():
         print(f"  - loaded {len(entries)} entries")
         internal_to_zip, basename_to_media_entries, all_internal_files = index_catalog(entries)
 
+        print("[INIT] Building global media index…")
+        global_media: Dict[str, List[Path]] = {}
+        gp_root = extracted_root / 'Takeout' / 'Google Photos'
+        if gp_root.exists():
+            for root, dirs, files in os.walk(gp_root):
+                for f in files:
+                    if f.startswith('._') or f.endswith('.json'):
+                        continue
+                    path = Path(root) / f
+                    if path.is_file():
+                        basename = f
+                        if basename not in global_media:
+                            global_media[basename] = []
+                        global_media[basename].append(path)
+        print(f"  - indexed {sum(len(v) for v in global_media.values())} media files")
+
         if miss_file.exists():
             print(f"[RESUME] Loading missing from {miss_file}")
             missing_from_extracted = load_missing_from_txt(miss_file)
@@ -627,6 +643,30 @@ def main():
             if args.fix_extensionless and extless:
                 print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
                 fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
+                # Re-index after fixing
+                sidecars = find_sidecar_jsons(extracted_root)
+                folder_media = {}
+                for sidecar in tqdm(sidecars, desc="Re-indexing media files by folder after fixing"):
+                    folder = sidecar.parent
+                    if folder not in folder_media:
+                        media_files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith('._') and not p.name.endswith('.json')]
+                        stems = {p.stem for p in media_files}
+                        names = {p.name for p in media_files}
+                        folder_media[folder] = {'stems': stems, 'names': names}
+                # Rebuild global media index
+                global_media = {}
+                gp_root = extracted_root / 'Takeout' / 'Google Photos'
+                if gp_root.exists():
+                    for root, dirs, files in os.walk(gp_root):
+                        for f in files:
+                            if f.startswith('._') or f.endswith('.json'):
+                                continue
+                            path = Path(root) / f
+                            if path.is_file():
+                                basename = f
+                                if basename not in global_media:
+                                    global_media[basename] = []
+                                global_media[basename].append(path)
 
             with dup_txt.open('w', encoding='utf-8') as f:
                 for stem, cnt in stem_counts.most_common():
@@ -681,6 +721,30 @@ def main():
             if args.fix_extensionless and extless:
                 print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
                 fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
+                # Re-index after fixing
+                sidecars = find_sidecar_jsons(extracted_root)
+                folder_media = {}
+                for sidecar in tqdm(sidecars, desc="Re-indexing media files by folder after fixing"):
+                    folder = sidecar.parent
+                    if folder not in folder_media:
+                        media_files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith('._') and not p.name.endswith('.json')]
+                        stems = {p.stem for p in media_files}
+                        names = {p.name for p in media_files}
+                        folder_media[folder] = {'stems': stems, 'names': names}
+                # Rebuild global media index
+                global_media = {}
+                gp_root = extracted_root / 'Takeout' / 'Google Photos'
+                if gp_root.exists():
+                    for root, dirs, files in os.walk(gp_root):
+                        for f in files:
+                            if f.startswith('._') or f.endswith('.json'):
+                                continue
+                            path = Path(root) / f
+                            if path.is_file():
+                                basename = f
+                                if basename not in global_media:
+                                    global_media[basename] = []
+                                global_media[basename].append(path)
 
             stem_counts = Counter()
             for sidecar_path, expected_base_path, stem in sidecar_missing:
@@ -772,6 +836,30 @@ def main():
         if args.fix_extensionless and extless:
             print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
             fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
+            # Re-index after fixing
+            sidecars = find_sidecar_jsons(extracted_root)
+            folder_media = {}
+            for sidecar in tqdm(sidecars, desc="Re-indexing media files by folder after fixing"):
+                folder = sidecar.parent
+                if folder not in folder_media:
+                    media_files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith('._') and not p.name.endswith('.json')]
+                    stems = {p.stem for p in media_files}
+                    names = {p.name for p in media_files}
+                    folder_media[folder] = {'stems': stems, 'names': names}
+            # Rebuild global media index
+            global_media = {}
+            gp_root = extracted_root / 'Takeout' / 'Google Photos'
+            if gp_root.exists():
+                for root, dirs, files in os.walk(gp_root):
+                    for f in files:
+                        if f.startswith('._') or f.endswith('.json'):
+                            continue
+                        path = Path(root) / f
+                        if path.is_file():
+                            basename = f
+                            if basename not in global_media:
+                                global_media[basename] = []
+                            global_media[basename].append(path)
 
         stem_counts = Counter()
         for sidecar_path, expected_base_path, stem in sidecar_missing:
