@@ -389,14 +389,14 @@ def load_tasks_from_plan(plan_tsv: Path, extracted_root: Path) -> List[dict]:
     return tasks
 
 
-def choose_source_for_basename(stem: str, extracted_root: Path, basename_to_media_entries: Dict[str, List[Tuple[Path, str]]]) -> List[Tuple[str, Optional[Path], Path]]:
+def choose_source_for_basename(stem: str, extracted_root: Path, basename_to_media_entries: Dict[str, List[Tuple[Path, str]]], global_media: Dict[str, List[Path]]) -> List[Tuple[str, Optional[Path], Optional[Path], Optional[str]]]:
     """
     Given a stem (e.g., 'DSC06959' or 'DSC06959-edited'), find candidate source files:
     - First, look for exact basename matches in the catalog index across archives (any folder).
-    - Return list of triples: (basename, extracted_source_path_if_exists, archive_zip_path_if_needed)
+    - Return list of quadruples: (basename, extracted_source_path_if_exists, archive_zip_path_if_needed, internal_path_if_archive)
       If extracted_source_path_if_exists is None, it means we must extract from the zip.
     """
-    candidates: List[Tuple[str, Optional[Path], Path]] = []
+    candidates: List[Tuple[str, Optional[Path], Optional[Path], Optional[str]]] = []
     probes = [
         f"{stem}.JPG", f"{stem}.JPEG", f"{stem}.HEIC", f"{stem}.PNG", f"{stem}.WEBP",
         f"{stem}.TIF", f"{stem}.TIFF", f"{stem}.BMP",
@@ -412,7 +412,23 @@ def choose_source_for_basename(stem: str, extracted_root: Path, basename_to_medi
                 continue
             seen.add(key)
             extracted_path = extracted_root / internal
-            candidates.append((bn, extracted_path if extracted_path.is_file() else None, zip_path))
+            candidates.append((bn, extracted_path if extracted_path.is_file() else None, zip_path, internal))
+    # Also check global media index for additional sources
+    for path in global_media.get(bn, []):
+        if path.is_file():
+            candidates.append((bn, path, None, None))
+    # Also check for extensionless sources (basename == stem)
+    for (zip_path, internal) in basename_to_media_entries.get(stem, []):
+        bn = stem
+        key = (str(zip_path), internal)
+        if key not in seen:
+            seen.add(key)
+            extracted_path = extracted_root / internal
+            candidates.append((bn, extracted_path if extracted_path.is_file() else None, zip_path, internal))
+    # And for global
+    for path in global_media.get(stem, []):
+        if path.is_file():
+            candidates.append((stem, path, None, None))
     return candidates
 
 def sha1sum(p: Path) -> str:
@@ -489,6 +505,23 @@ def main():
 
         warn_gap_in_parts(archives_dir)
 
+    print("[INIT] Building global media index…")
+    global_media: Dict[str, List[Path]] = {}
+    gp_root = extracted_root / 'Takeout' / 'Google Photos'
+    if gp_root.exists():
+        for root, dirs, files in os.walk(gp_root):
+            for f in files:
+                if f.startswith('._') or f.endswith('.json'):
+                    continue
+                if MEDIA_EXT_RE.search(f) or not '.' in f:
+                    path = Path(root) / f
+                    if path.is_file():
+                        basename = f
+                        if basename not in global_media:
+                            global_media[basename] = []
+                        global_media[basename].append(path)
+    print(f"  - indexed {sum(len(v) for v in global_media.values())} media files")
+
     cat_tsv = report_dir / 'takeout_zip_catalog.tsv'
     miss_file = report_dir / 'missing_from_extracted.txt'
     plan_tsv = report_dir / 'album_fill_plan.tsv'
@@ -519,6 +552,22 @@ def main():
             print(f"[RESUME] Loading plan from {plan_tsv}")
             tasks = load_tasks_from_plan(plan_tsv, extracted_root)
             print(f"  - loaded {len(tasks)} tasks")
+            # Update candidates for MISSING tasks using current indexes
+            for t in tasks:
+                if not t['candidates']:
+                    t['candidates'] = choose_source_for_basename(t['stem'], extracted_root, basename_to_media_entries, global_media)
+            # Update desired_filename and internal for tasks that now have candidates
+            for t in tasks:
+                if t['candidates']:
+                    chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
+                    for bn, ex_src, zp, internal in t['candidates']:
+                        if ex_src is not None:
+                            chosen_bn, extracted_src, zip_path, chosen_internal = bn, ex_src, None, None
+                            break
+                    if chosen_bn is None:
+                        chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
+                    t['desired_filename'] = chosen_bn
+                    t['internal'] = chosen_internal if zip_path else None
             stem_counts = Counter(t['stem'] for t in tasks)
 
             extless = []
@@ -545,6 +594,28 @@ def main():
                     if cnt > 1:
                         f.write(f"{stem}\t{cnt}\n")
             print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
+
+            # Update the plan with found sources
+            with plan_tsv.open('w', encoding='utf-8') as f:
+                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+                for t in tasks:
+                    if not t['candidates']:
+                        ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
+                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                        continue
+                    chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
+                    for bn, ex_src, zp, internal in t['candidates']:
+                        if ex_src is not None:
+                            chosen_bn, extracted_src, zip_path, chosen_internal = bn, ex_src, None, None
+                            break
+                    if chosen_bn is None:
+                        chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
+                    t['desired_filename'] = chosen_bn
+                    if extracted_src is not None:
+                        f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
+                    else:
+                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
+            print(f"  - updated plan: {plan_tsv}")
 
         else:
             print(f"[4/6] Scanning sidecar JSONs to detect album-missing media…")
@@ -575,7 +646,7 @@ def main():
             stem_counts = Counter()
             for sidecar_path, expected_base_path, stem in sidecar_missing:
                 album_folder = sidecar_path.parent
-                candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries)
+                candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries, global_media)
                 tasks.append({
                     'album_folder': album_folder,
                     'desired_filename': None,
@@ -599,25 +670,20 @@ def main():
                         ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
                         f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
                         continue
-                    chosen_bn, extracted_src, zip_path = None, None, None
-                    for bn, ex_src, zp in t['candidates']:
+                    chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
+                    for bn, ex_src, zp, internal in t['candidates']:
                         if ex_src is not None:
-                            chosen_bn, extracted_src, zip_path = bn, ex_src, None
+                            chosen_bn, extracted_src, zip_path, chosen_internal = bn, ex_src, None, None
                             break
                     if chosen_bn is None:
-                        chosen_bn, extracted_src, zip_path = t['candidates'][0]
+                        chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
                     t['desired_filename'] = chosen_bn
                     if extracted_src is not None:
                         f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
                         t['internal'] = None
                     else:
-                        z_internal = None
-                        for zp, internal in basename_to_media_entries.get(chosen_bn, []):
-                            if str(zp) == str(zip_path):
-                                z_internal = internal
-                                break
-                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{z_internal}\n")
-                        t['internal'] = z_internal
+                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
+                        t['internal'] = chosen_internal
             print(f"  - wrote plan: {plan_tsv}")
 
     else:
@@ -671,7 +737,7 @@ def main():
         stem_counts = Counter()
         for sidecar_path, expected_base_path, stem in sidecar_missing:
             album_folder = sidecar_path.parent
-            candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries)
+            candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries, global_media)
             tasks.append({
                 'album_folder': album_folder,
                 'desired_filename': None,
@@ -695,25 +761,20 @@ def main():
                     ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
                     f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
                     continue
-                chosen_bn, extracted_src, zip_path = None, None, None
-                for bn, ex_src, zp in t['candidates']:
+                chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
+                for bn, ex_src, zp, internal in t['candidates']:
                     if ex_src is not None:
-                        chosen_bn, extracted_src, zip_path = bn, ex_src, None
+                        chosen_bn, extracted_src, zip_path, chosen_internal = bn, ex_src, None, None
                         break
                 if chosen_bn is None:
-                    chosen_bn, extracted_src, zip_path = t['candidates'][0]
+                    chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
                 t['desired_filename'] = chosen_bn
                 if extracted_src is not None:
                     f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
                     t['internal'] = None
                 else:
-                    z_internal = None
-                    for zp, internal in basename_to_media_entries.get(chosen_bn, []):
-                        if str(zp) == str(zip_path):
-                            z_internal = internal
-                            break
-                    f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{z_internal}\n")
-                    t['internal'] = z_internal
+                    f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
+                    t['internal'] = chosen_internal
         print(f"  - wrote plan: {plan_tsv}")
 
     # Common part
@@ -721,7 +782,7 @@ def main():
     print(f"[5/6] Preview: {len(to_fix)} album media to place (that we can source).")
     preview_n = min(10, len(to_fix))
     for i, t in enumerate(to_fix[:preview_n], 1):
-        state = "EXTRACTED" if any(ex is not None for _, ex, _ in t['candidates']) else "ARCHIVE"
+        state = "EXTRACTED" if any(ex is not None for _, ex, _, _ in t['candidates']) else "ARCHIVE"
         print(f"  {i:>3}. {t['album_folder'].name}/{t['desired_filename']}  <- {state}")
 
     proceed = args.yes
@@ -738,7 +799,7 @@ def main():
         chosen_bn = t['desired_filename']
         src_path = None
         zip_src = None
-        for bn, ex_src, zp in t['candidates']:
+        for bn, ex_src, zp, internal in t['candidates']:
             if bn != chosen_bn:
                 continue
             if ex_src is not None and ex_src.is_file():
