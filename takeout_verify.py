@@ -258,12 +258,28 @@ def detect_extensionless_media(sidecars: List[Path]) -> List[dict]:
                 'mime': m,
                 'suggested_ext': suggested,
             })
+        elif stem == ".supplemental-metadata":
+            # Special case for malformed sidecars named ".supplemental-metadata.json"
+            folder = Path(s).parent
+            possible_media = [p for p in folder.iterdir() if p.is_file() and p.name.startswith('.') and p.suffix == '' and not p.name.endswith('.json')]
+            if possible_media:
+                media = possible_media[0]  # assume the first one
+                m = mime_type(media)
+                suggested = MIME_EXT_MAP.get(m, None)
+                findings.append({
+                    'folder': str(media.parent),
+                    'stem': media.name,
+                    'media_path': media,
+                    'sidecar_path': Path(s),
+                    'mime': m,
+                    'suggested_ext': suggested,
+                })
     return findings
 
-def fix_extensionless_media(findings: List[dict], dry_run: bool, force: bool):
+def fix_extensionless_media(findings: List[dict], dry_run: bool, force: bool, extracted_root: Path):
     """
-    For each finding, rename 'folder/stem' -> 'folder/stem<ext>' and adjust sidecar:
-      'folder/stem.supplemental-metadata.json' -> 'folder/stem<ext>.supplemental-metadata.json'
+    For each finding, rename 'folder/stem' -> 'folder/stem<ext>' and adjust ALL sidecars:
+      'stem.supplemental-metadata.json' -> 'stem<ext>.supplemental-metadata.json'
     Skip when suggested_ext is None.
     """
     for f in findings:
@@ -275,26 +291,42 @@ def fix_extensionless_media(findings: List[dict], dry_run: bool, force: bool):
             continue
         target_media = media.with_name(media.name + ext)
         target_sidecar = sidecar.with_name(media.name + ext + SIDECAR_SUFFIX)
+        # Find all sidecars to rename
+        old_sidecar_name = f['stem'] + SIDECAR_SUFFIX
+        new_sidecar_name = f['stem'] + ext + SIDECAR_SUFFIX
+        sidecars_to_rename = []
+        for root, dirs, files in os.walk(extracted_root):
+            for file in files:
+                if file == old_sidecar_name:
+                    sidecars_to_rename.append(Path(root) / file)
         # Conflicts
         if target_media.exists() and not force:
             print(f"  [SKIP] target exists: {target_media} (use --force to overwrite)")
             continue
-        if target_sidecar.exists() and not force:
-            print(f"  [SKIP] target exists: {target_sidecar} (use --force to overwrite)")
-            continue
+        for sc in sidecars_to_rename:
+            target_sc = sc.with_name(new_sidecar_name)
+            if target_sc.exists() and not force:
+                print(f"  [SKIP] target exists: {target_sc} (use --force to overwrite)")
+                continue
         if dry_run:
             print(f"  [DRY] rename {media.name} -> {target_media.name}")
-            print(f"  [DRY] rename {sidecar.name} -> {target_sidecar.name}")
+            for sc in sidecars_to_rename:
+                target_sc = sc.with_name(new_sidecar_name)
+                print(f"  [DRY] rename {sc} -> {target_sc}")
             continue
         # Perform renames
         try:
+            # Rename media
             if target_media.exists() and force:
                 target_media.unlink()
             media.rename(target_media)
-            if target_sidecar.exists() and force:
-                target_sidecar.unlink()
-            sidecar.rename(target_sidecar)
-            print(f"  [OK ] fixed: {target_media.name} (+ sidecar)")
+            # Rename all sidecars
+            for sc in sidecars_to_rename:
+                target_sc = sc.with_name(new_sidecar_name)
+                if target_sc.exists() and force:
+                    target_sc.unlink()
+                sc.rename(target_sc)
+            print(f"  [OK ] fixed: {target_media.name} (+ {len(sidecars_to_rename)} sidecars)")
         except Exception as e:
             print(f"  [ERR] failed to fix {media}: {e}", file=sys.stderr)
 
@@ -513,21 +545,20 @@ def main():
         total_files = 0
         for root, dirs, files in os.walk(gp_root):
             for f in files:
-                if not f.startswith('._') and not f.endswith('.json') and (MEDIA_EXT_RE.search(f) or not '.' in f):
+                if not f.startswith('._') and not f.endswith('.json'):
                     total_files += 1
         with tqdm(total=total_files, desc="Building global media index") as pbar:
             for root, dirs, files in os.walk(gp_root):
                 for f in files:
                     if f.startswith('._') or f.endswith('.json'):
                         continue
-                    if MEDIA_EXT_RE.search(f) or not '.' in f:
-                        path = Path(root) / f
-                        if path.is_file():
-                            basename = f
-                            if basename not in global_media:
-                                global_media[basename] = []
-                            global_media[basename].append(path)
-                            pbar.update(1)
+                    path = Path(root) / f
+                    if path.is_file():
+                        basename = f
+                        if basename not in global_media:
+                            global_media[basename] = []
+                        global_media[basename].append(path)
+                        pbar.update(1)
     print(f"  - indexed {sum(len(v) for v in global_media.values())} media files")
 
     cat_tsv = report_dir / 'takeout_zip_catalog.tsv'
@@ -595,7 +626,7 @@ def main():
 
             if args.fix_extensionless and extless:
                 print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
-                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
 
             with dup_txt.open('w', encoding='utf-8') as f:
                 for stem, cnt in stem_counts.most_common():
@@ -649,7 +680,7 @@ def main():
 
             if args.fix_extensionless and extless:
                 print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
-                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+                fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
 
             stem_counts = Counter()
             for sidecar_path, expected_base_path, stem in sidecar_missing:
@@ -740,7 +771,7 @@ def main():
 
         if args.fix_extensionless and extless:
             print('[STEP] Fixing extensionless media (rename & adjust sidecars)…')
-            fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force)
+            fix_extensionless_media(extless, dry_run=args.dry_run, force=args.force, extracted_root=extracted_root)
 
         stem_counts = Counter()
         for sidecar_path, expected_base_path, stem in sidecar_missing:
