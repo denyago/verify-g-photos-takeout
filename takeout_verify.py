@@ -189,10 +189,10 @@ def find_sidecar_jsons(extracted_root: Path) -> List[Path]:
                         seen.add(p)
     return candidates
 
-def sidecar_missing_media(sidecars: List[Path], folder_media: Dict[Path, Dict[str, set]]) -> List[Tuple[Path, Path, str]]:
+def sidecar_missing_media(sidecars: List[Path], folder_media: Dict[Path, Dict[str, set]]) -> List[Tuple[Path, Path, str, str]]:
     """
     For each sidecar, check if a sibling media with same basename exists.
-    Return list of tuples: (sidecar_path, expected_media_path, basename).
+    Return list of tuples: (sidecar_path, expected_media_path, basename, mime_type).
     """
     missing = []
     for j in tqdm(sidecars, desc="Scanning sidecars for missing media"):
@@ -205,7 +205,15 @@ def sidecar_missing_media(sidecars: List[Path], folder_media: Dict[Path, Dict[st
         if folder in folder_media:
             has_media = (stem in folder_media[folder]['names'] if '.' in stem else stem in folder_media[folder]['stems'])
         if not has_media:
-            missing.append((Path(j), folder / stem, stem))
+            # Load mime
+            mime = ''
+            try:
+                with j.open('r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    mime = data.get('mimeType', '')
+            except:
+                pass
+            missing.append((Path(j), folder / stem, stem, mime))
     return missing
 
 
@@ -391,11 +399,19 @@ def load_tasks_from_plan(plan_tsv: Path, extracted_root: Path) -> List[dict]:
             if not line:
                 continue
             parts = line.split('\t')
-            if len(parts) == 5:
-                album_folder_str, desired_filename, source_state, source_path_or_zip, internal_if_zip = parts
+            if len(parts) == 6:
+                album_folder_str, desired_filename, source_state, source_path_or_zip, internal_if_zip, sidecar_path_str = parts
                 album_folder = Path(album_folder_str)
-                stem = Path(desired_filename).stem  # remove ext
-                sidecar = album_folder / (stem + SIDECAR_SUFFIX)
+                sidecar_path = Path(sidecar_path_str)
+                stem = sidecar_path.stem
+                # Load mime
+                mime = ''
+                try:
+                    with sidecar_path.open('r', encoding='utf-8') as sf:
+                        data = json.load(sf)
+                        mime = data.get('mimeType', '')
+                except:
+                    pass
                 if source_state == 'EXTRACTED':
                     extracted_src = Path(source_path_or_zip)
                     zip_path = None
@@ -414,9 +430,10 @@ def load_tasks_from_plan(plan_tsv: Path, extracted_root: Path) -> List[dict]:
                     'album_folder': album_folder,
                     'desired_filename': desired_filename,
                     'stem': stem,
-                    'sidecar': sidecar,
+                    'sidecar': sidecar_path,
                     'candidates': candidates,
                     'internal': internal,
+                    'mime': mime
                 })
     return tasks
 
@@ -676,11 +693,17 @@ def main():
 
             # Update the plan with found sources
             with plan_tsv.open('w', encoding='utf-8') as f:
-                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\tsidecar_path\n")
                 for t in tasks:
                     if not t['candidates']:
-                        ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
-                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                        ext_part = ''
+                        if '.' not in t['stem']:
+                            ext = MIME_EXT_MAP.get(t['mime'], '')
+                            if ext:
+                                ext_part = '.' + ext
+                            else:
+                                ext_part = '<unknown-ext>'
+                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\t{t['sidecar']}\n")
                         continue
                     chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
                     for bn, ex_src, zp, internal in t['candidates']:
@@ -689,11 +712,19 @@ def main():
                             break
                     if chosen_bn is None:
                         chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
-                    t['desired_filename'] = chosen_bn
+                    desired = chosen_bn
+                    if '.' not in desired:
+                        ext = MIME_EXT_MAP.get(t['mime'], '')
+                        if ext:
+                            desired = chosen_bn + '.' + ext
+                        else:
+                            desired = chosen_bn + '<unknown-ext>'
+                    t['desired_filename'] = desired
+                    t['internal'] = chosen_internal
                     if extracted_src is not None:
-                        f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
+                        f.write(f"{t['album_folder']}\t{desired}\tEXTRACTED\t{extracted_src}\t-\t{t['sidecar']}\n")
                     else:
-                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
+                        f.write(f"{t['album_folder']}\t{desired}\tARCHIVE\t{zip_path}\t{chosen_internal}\t{t['sidecar']}\n")
             print(f"  - updated plan: {plan_tsv}")
 
         else:
@@ -747,7 +778,7 @@ def main():
                                 global_media[basename].append(path)
 
             stem_counts = Counter()
-            for sidecar_path, expected_base_path, stem in sidecar_missing:
+            for sidecar_path, expected_base_path, stem, mime in sidecar_missing:
                 album_folder = sidecar_path.parent
                 candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries, global_media)
                 tasks.append({
@@ -757,6 +788,7 @@ def main():
                     'sidecar': sidecar_path,
                     'candidates': candidates,
                     'internal': None,  # will be set later
+                    'mime': mime
                 })
                 stem_counts[stem] += 1
 
@@ -767,11 +799,17 @@ def main():
             print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
 
             with plan_tsv.open('w', encoding='utf-8') as f:
-                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+                f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\tsidecar_path\n")
                 for t in tasks:
                     if not t['candidates']:
-                        ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
-                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                        ext_part = ''
+                        if '.' not in t['stem']:
+                            ext = MIME_EXT_MAP.get(t['mime'], '')
+                            if ext:
+                                ext_part = '.' + ext
+                            else:
+                                ext_part = '<unknown-ext>'
+                        f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\t{t['sidecar']}\n")
                         continue
                     chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
                     for bn, ex_src, zp, internal in t['candidates']:
@@ -780,12 +818,19 @@ def main():
                             break
                     if chosen_bn is None:
                         chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
-                    t['desired_filename'] = chosen_bn
+                    desired = chosen_bn
+                    if '.' not in desired:
+                        ext = MIME_EXT_MAP.get(t['mime'], '')
+                        if ext:
+                            desired = chosen_bn + '.' + ext
+                        else:
+                            desired = chosen_bn + '<unknown-ext>'
+                    t['desired_filename'] = desired
+                    t['internal'] = chosen_internal
                     if extracted_src is not None:
-                        f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
-                        t['internal'] = None
+                        f.write(f"{t['album_folder']}\t{desired}\tEXTRACTED\t{extracted_src}\t-\t{t['sidecar']}\n")
                     else:
-                        f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
+                        f.write(f"{t['album_folder']}\t{desired}\tARCHIVE\t{zip_path}\t{chosen_internal}\t{t['sidecar']}\n")
                         t['internal'] = chosen_internal
             print(f"  - wrote plan: {plan_tsv}")
 
@@ -862,7 +907,7 @@ def main():
                             global_media[basename].append(path)
 
         stem_counts = Counter()
-        for sidecar_path, expected_base_path, stem in sidecar_missing:
+        for sidecar_path, expected_base_path, stem, mime in sidecar_missing:
             album_folder = sidecar_path.parent
             candidates = choose_source_for_basename(stem, extracted_root, basename_to_media_entries, global_media)
             tasks.append({
@@ -872,6 +917,7 @@ def main():
                 'sidecar': sidecar_path,
                 'candidates': candidates,
                 'internal': None,  # will be set
+                'mime': mime
             })
             stem_counts[stem] += 1
 
@@ -882,11 +928,17 @@ def main():
         print(f"  - stems missing across multiple albums: {sum(1 for c in stem_counts.values() if c>1)} (details: {dup_txt})")
 
         with plan_tsv.open('w', encoding='utf-8') as f:
-            f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\n")
+            f.write("album_folder\tdesired_filename\tsource_state\tsource_path_or_zip\tinternal_if_zip\tsidecar_path\n")
             for t in tasks:
                 if not t['candidates']:
-                    ext_part = '' if '.' in t['stem'] else '<unknown-ext>'
-                    f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\n")
+                    ext_part = ''
+                    if '.' not in t['stem']:
+                        ext = MIME_EXT_MAP.get(t['mime'], '')
+                        if ext:
+                            ext_part = '.' + ext
+                        else:
+                            ext_part = '<unknown-ext>'
+                    f.write(f"{t['album_folder']}\t{t['stem']}{ext_part}\tMISSING\t-\t-\t{t['sidecar']}\n")
                     continue
                 chosen_bn, extracted_src, zip_path, chosen_internal = None, None, None, None
                 for bn, ex_src, zp, internal in t['candidates']:
@@ -895,13 +947,19 @@ def main():
                         break
                 if chosen_bn is None:
                     chosen_bn, extracted_src, zip_path, chosen_internal = t['candidates'][0]
-                t['desired_filename'] = chosen_bn
+                desired = chosen_bn
+                if '.' not in desired:
+                    ext = MIME_EXT_MAP.get(t['mime'], '')
+                    if ext:
+                        desired = chosen_bn + '.' + ext
+                    else:
+                        desired = chosen_bn + '<unknown-ext>'
+                t['desired_filename'] = desired
+                t['internal'] = chosen_internal
                 if extracted_src is not None:
-                    f.write(f"{t['album_folder']}\t{chosen_bn}\tEXTRACTED\t{extracted_src}\t-\n")
-                    t['internal'] = None
+                    f.write(f"{t['album_folder']}\t{desired}\tEXTRACTED\t{extracted_src}\t-\t{t['sidecar']}\n")
                 else:
-                    f.write(f"{t['album_folder']}\t{chosen_bn}\tARCHIVE\t{zip_path}\t{chosen_internal}\n")
-                    t['internal'] = chosen_internal
+                    f.write(f"{t['album_folder']}\t{desired}\tARCHIVE\t{zip_path}\t{chosen_internal}\t{t['sidecar']}\n")
         print(f"  - wrote plan: {plan_tsv}")
 
     # Common part
