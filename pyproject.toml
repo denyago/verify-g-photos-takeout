@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "takeout-verify"
+version = "0.1.0"
+description = "Google Photos Takeout verification and repair tool"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "tqdm",
+]
+authors = [
+    {name = "Vibe-coded with AI assistance"},
+]
+maintainers = [
+    {name = "Vibe-coded with AI assistance"},
+]
+keywords = ["google-photos", "takeout", "verification", "repair"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Utilities",
+]
+
+[project.scripts]
+takeout-verify = "takeout_verify:main"
+
+[tool.setuptools]
+packages = ["."]
+
+[tool.setuptools.package-data]
+"" = ["*.md"]
